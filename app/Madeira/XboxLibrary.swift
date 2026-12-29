@@ -49,8 +49,9 @@ private struct XboxAccountPayload: Decodable {
 private struct XboxLibraryPayload: Codable {
     let subscription: String?
     let items: [XboxOwnedGame]
-    /// xbox-xsts-reason: optional Xbox tokens Xbox refused ("[xbox-auth] ..." codes, no tokens).
+    /// Sanitized query diagnostics (no credentials).
     let notices: [String]?
+    var subscriptionLookupFailed: Bool?
     /// (xbox-library-whole) A part of the list could not be fetched just now.
     var incomplete: Bool?
 }
@@ -145,6 +146,7 @@ enum XboxProgramPick {
     @Published private(set) var signedIn = false
     @Published private(set) var accountName: String?
     @Published private(set) var subscriptionName: String?
+    @Published private(set) var subscriptionLookupFailed = false
     @Published private(set) var owned: [XboxOwnedGame] = []
     @Published private(set) var installed: [String: XboxInstalledGame] = [:]
     @Published private(set) var refreshing = false
@@ -338,6 +340,7 @@ enum XboxProgramPick {
         loggedBackoffOnce = false
         accountName = nil
         subscriptionName = nil
+        subscriptionLookupFailed = false
         owned = []
         libraryUpdated = nil
         try? FileManager.default.removeItem(at: Self.cacheURL)
@@ -365,6 +368,10 @@ enum XboxProgramPick {
         }
 
         let market = Locale.current.region?.identifier ?? "US"
+        let lang = Locale.current.language.languageCode?.identifier ?? "en"
+        let queryLanguage = "\(lang)-\(market)"
+        setenv("MADEIRA_XBOX_QUERY_LANGUAGE", queryLanguage, 1)
+        LogStore.shared.log("[xbox-library] query locale=\(queryLanguage) market=\(market)")
         setenv("MADEIRA_XBOX_MP_RP_SLASH", Self.mpSlash ? "1" : "0", 1)
         setenv("MADEIRA_XBOX_LAUNCH_SAFE", Self.launchSafe ? "1" : "0", 1)
         setenv("MADEIRA_XBOX_LIBRARY_WHOLE", Self.libraryWhole ? "1" : "0", 1)
@@ -390,7 +397,9 @@ enum XboxProgramPick {
             if let data = json.data(using: .utf8) {
                 let payload = try JSONDecoder().decode(XboxLibraryPayload.self, from: data)
                 // xbox-mp-rp-slash: how many games came back (a count only), so a log shows whether the list filled.
-                LogStore.shared.log("[xbox-library] games=\(payload.items.count) token-refusals=\(payload.notices?.count ?? 0)")
+                subscriptionLookupFailed = payload.subscriptionLookupFailed ?? false
+                let subscriptionState = payload.subscription != nil ? "detected" : (subscriptionLookupFailed ? "unverified" : "not-detected")
+                LogStore.shared.log("[xbox-library] games=\(payload.items.count) query-notices=\(payload.notices?.count ?? 0) subscription=\(subscriptionState)")
                 for notice in payload.notices ?? [] {
                     if notice.contains("http=400") {
                         sessionBackedOff = true
@@ -418,6 +427,7 @@ enum XboxProgramPick {
             }
         } catch {
             if Self.libraryWhole, mine != session { return }
+            subscriptionLookupFailed = true
             if interactive {
                 self.error = error.localizedDescription
             }
@@ -809,6 +819,7 @@ enum XboxProgramPick {
         guard let data = try? Data(contentsOf: Self.cacheURL) else { return }
         if let payload = try? JSONDecoder().decode(XboxLibraryPayload.self, from: data) {
             subscriptionName = payload.subscription
+            subscriptionLookupFailed = payload.subscriptionLookupFailed ?? false
             owned = payload.items
         } else if let items = try? JSONDecoder().decode([XboxOwnedGame].self, from: data) {
             owned = items
@@ -817,7 +828,8 @@ enum XboxProgramPick {
 
     private func saveCache() {
         try? FileManager.default.createDirectory(at: Self.support, withIntermediateDirectories: true)
-        let payload = XboxLibraryPayload(subscription: subscriptionName, items: owned, notices: nil)
+        let payload = XboxLibraryPayload(subscription: subscriptionName, items: owned, notices: nil,
+                                         subscriptionLookupFailed: subscriptionLookupFailed)
         if let data = try? JSONEncoder().encode(payload) {
             try? data.write(to: Self.cacheURL, options: .atomic)
         }

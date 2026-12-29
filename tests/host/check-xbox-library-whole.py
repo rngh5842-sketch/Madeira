@@ -96,6 +96,15 @@ fn main() {
         n, inc, _ = run({"part": [(503, {})] * 9}); check("a part that keeps failing is reported (%d of 45, incomplete=%s)" % (n, inc), n in (25, 40) and inc is True)
         n, inc, _ = run({"beige": [(500, {})]}); check("so is a failed list of the player's games (incomplete=%s)" % inc, inc is True)
         n, inc, _ = run({"beige": [(403, {})]}); check("a refusal is not (incomplete=%s)" % inc, not inc)
+        _, _, o = run({"beige": [(400, {"message": "invalid language", "secret": "DO_NOT_LOG"})],
+                        "collections": [(404, {"secret": "DO_NOT_LOG"}), (404, {})]})
+        check("failed query is unverified, not a fabricated subscription",
+              o.get("subscription") is None and o.get("subscriptionLookupFailed") is True)
+        check("diagnostics are categorized, never raw bodies",
+              "reason=locale" in str(o.get("notices")) and "DO_NOT_LOG" not in str(o))
+        _, _, o = run({"collections": [(200, {}), (200, {})]})
+        check("missing items field cannot prove successful subscription verification",
+              o.get("subscriptionLookupFailed") is True)
         n, inc, _ = run({"part": [(503, {})] * 9}, MADEIRA_XBOX_LIBRARY_WHOLE="0"); check("0: one try, as before", n in (25, 40) and asked.count("part") == 1)
         o = run({}, ODD_TOKEN="1")[2]; check("an unknown kind of token gives an error, not a crash (%s)" % o.get("error"), o.get("error") == -1)
         srv.shutdown()
@@ -121,6 +130,7 @@ func madeira_xodus_fetch_library(_ m: String, _ o: UnsafeMutablePointer<UnsafeMu
     static let cacheURL = URL(fileURLWithPath: "/nonexistent/x")
     var signedIn = false, accountName: String?, subscriptionName: String?, owned: [XboxOwnedGame] = [], refreshing = false, libraryUpdated: Date?, error: String?
     var sessionBackedOff = false, loggedBackoffOnce = false, xodusReady = true, saved: [String] = []
+    var subscriptionLookupFailed = false
     func ensureInitialized() {}; func ensureInitializedAsync() async {}
     func syncAuthState() { signedIn = signedInRust; accountName = signedInRust ? account : nil }
     func saveCache() { saved = owned.map(\\.productId) }

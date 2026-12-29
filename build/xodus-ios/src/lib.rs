@@ -826,8 +826,10 @@ pub extern "C" fn madeira_xodus_exchange_da_token(
 #[serde(rename_all = "camelCase")]
 struct LibraryResponseJson {
     subscription: Option<String>,
+    /// True when no subscription was identified and the Collections lookup could not be verified.
+    subscription_lookup_failed: bool,
     items: Vec<LibraryItemJson>,
-    /// Optional token refusals ([xbox-auth] codes) for the app log; the list still loads.
+    /// Sanitized query diagnostics; never includes the raw response or account data.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     notices: Vec<String>,
     /// (xbox-library-whole) A part of the list could not be fetched just now: games may be missing.
@@ -837,6 +839,39 @@ struct LibraryResponseJson {
 /// No connection, too many requests or a server error: the same request can work later. A refusal is not that.
 fn passing_failure(answer: &reqwest::Result<reqwest::Response>) -> bool {
     answer.as_ref().map_or(true, |r| r.status().as_u16() == 429 || r.status().is_server_error())
+}
+
+/// Return only fixed categories: response bodies may contain identifiers, tokens or PII.
+/// Consume at most 8 KiB and never print the body, arbitrary headers, or request URL.
+async fn xbox_library_failure(route: &str, mut response: reqwest::Response) -> String {
+    let status = response.status().as_u16();
+    let mime = response.headers().get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+    let format = if mime.contains("json") { "json" }
+        else if mime.contains("html") { "html" }
+        else if mime.contains("xml") { "xml" }
+        else if mime.is_empty() { "unspecified" } else { "other" };
+    let mut body: Vec<u8> = Vec::new();
+    while body.len() < 8192 {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = chunk.len().min(8192 - body.len());
+                body.extend_from_slice(&chunk[..take]);
+            }
+            _ => break,
+        }
+    }
+    let lower = String::from_utf8_lossy(&body).to_ascii_lowercase();
+    let reason = if status == 429 { "rate-limit" }
+        else if lower.contains("signature") { "signature" }
+        else if lower.contains("invalid token") || lower.contains("invalid_token") || lower.contains("expired token") { "token" }
+        else if status == 401 || status == 403 || lower.contains("unauthorized") || lower.contains("forbidden") || lower.contains("access denied") { "authorization" }
+        else if lower.contains("market") || lower.contains("locale") || lower.contains("language") { "locale" }
+        else if status == 404 { "not-found" }
+        else if status == 400 { "bad-request" }
+        else if status >= 500 { "server" }
+        else { "other" };
+    format!("{route} HTTP {status} format={format} reason={reason} body-bytes-sampled={}", body.len())
 }
 
 #[derive(Serialize)]
@@ -852,7 +887,7 @@ struct LibraryItemJson {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CollectionsResponse {
-    #[serde(default)]
+    // A missing items field is not proof of an empty entitlement list.
     items: Vec<CollectionItem>,
     continuation_token: Option<String>,
 }
@@ -889,6 +924,15 @@ pub extern "C" fn madeira_xodus_fetch_library(
     };
 
     let mkt = cstr_opt(market).unwrap_or_else(|| "US".to_string());
+    // Use the player's actual locale, not a different market or subscription.
+    // Only accept a small BCP-47 language-region subset (e.g. ko-KR).
+    let language = std::env::var("MADEIRA_XBOX_QUERY_LANGUAGE").ok()
+        .filter(|value| {
+            let Some((lang, region)) = value.split_once('-') else { return false; };
+            (2..=3).contains(&lang.len()) && lang.bytes().all(|b| b.is_ascii_lowercase())
+                && region.len() == 2 && region.bytes().all(|b| b.is_ascii_uppercase())
+        })
+        .unwrap_or_else(|| "en-US".to_string());
 
     if let Err(e) = ensure_device(st) {
         set_err(error, e);
@@ -973,6 +1017,7 @@ pub extern "C" fn madeira_xodus_fetch_library(
         let mut subscription_name: Option<String> = None;
         let mut has_pc_gamepass = false;
         let mut license_sources_ok = false;
+        let mut collections_read_ok = false;
 
         let match_gp_sub = |pid: &str| -> Option<(&'static str, bool)> {
             if pid.eq_ignore_ascii_case("CFQ7TTC10QFD") {
@@ -1113,7 +1158,7 @@ pub extern "C" fn madeira_xodus_fetch_library(
 
         if let Some(auth_t) = pcgafd_auth_header {
             let url = format!(
-                "https://beige.xboxservices.com/pcgafd/mygames?market={mkt}&language=en-US&appVersion=2605.1001.14.0"
+                "https://beige.xboxservices.com/pcgafd/mygames?market={mkt}&language={language}&appVersion=2605.1001.14.0"
             );
             let answer = st
                 .client
@@ -1126,7 +1171,6 @@ pub extern "C" fn madeira_xodus_fetch_library(
             if let Ok(resp) = answer {
                 let status = resp.status();
                 if status.is_success() {
-                    license_sources_ok = true;
                     if let Ok(json) = resp.json::<serde_json::Value>().await {
                         let arrays: Vec<&Vec<serde_json::Value>> = if let Some(arr) = json.as_array() {
                             vec![arr]
@@ -1136,6 +1180,11 @@ pub extern "C" fn madeira_xodus_fetch_library(
                                 .filter_map(|k| json.get(*k).and_then(|v| v.as_array()))
                                 .collect()
                         };
+                        if arrays.is_empty() {
+                            notices.push("pcgafd/mygames HTTP success but list schema unrecognized".to_string());
+                        } else {
+                            license_sources_ok = true;
+                        }
                         for arr in arrays {
                             for item in arr {
                                 let is_pass = item
@@ -1158,12 +1207,17 @@ pub extern "C" fn madeira_xodus_fetch_library(
                                 }
                             }
                         }
+                    } else {
+                        notices.push("pcgafd/mygames HTTP success but invalid JSON".to_string());
                     }
                 } else {
-                    eprintln!("[xbox-library] pcgafd/mygames HTTP {status}");
-                    notices.push(format!("[xbox-library] pcgafd/mygames HTTP {}", status.as_u16()));
+                    notices.push(xbox_library_failure("pcgafd/mygames", resp).await);
                 }
+            } else {
+                notices.push("pcgafd/mygames network failure".to_string());
             }
+        } else {
+            notices.push("pcgafd/mygames skipped: authorization unavailable".to_string());
         }
 
         // 1b. Collections v8.0 publisherQuery (owned licensed PC games & active Game Pass subscriptions; requires http://mp.microsoft.com XSTS)
@@ -1189,18 +1243,19 @@ pub extern "C" fn madeira_xodus_fetch_library(
                     .await;
                 incomplete |= passing_failure(&answer);
                 let Ok(resp) = answer else {
+                    notices.push("collections-v8 network failure".to_string());
                     break;
                 };
-                let status = resp.status();
-                if !status.is_success() {
-                    eprintln!("[xbox-library] collections v8 publisherQuery HTTP {status}");
-                    notices.push(format!("[xbox-library] collections-v8 HTTP {}", status.as_u16()));
+                if !resp.status().is_success() {
+                    notices.push(xbox_library_failure("collections-v8", resp).await);
                     break;
                 }
-                license_sources_ok = true;
                 let Ok(parsed) = resp.json::<CollectionsResponse>().await else {
+                    notices.push("collections-v8 HTTP success but response schema unrecognized".to_string());
                     break;
                 };
+                license_sources_ok = true;
+                collections_read_ok = true;
                 for item in parsed.items {
                     record_collection_item(item);
                 }
@@ -1209,6 +1264,8 @@ pub extern "C" fn madeira_xodus_fetch_library(
                     break;
                 }
             }
+        } else {
+            notices.push("collections-v8 skipped: authorization or account reference unavailable".to_string());
         }
 
         // 1c. Collections v7.0 b2bLicense fallback (requires http://mp.microsoft.com XSTS)
@@ -1224,22 +1281,29 @@ pub extern "C" fn madeira_xodus_fetch_library(
             incomplete |= passing_failure(&answer);
             if let Ok(resp) = answer {
                 if resp.status().is_success() {
-                    license_sources_ok = true;
                     if let Ok(parsed) = resp.json::<CollectionsResponse>().await {
+                        license_sources_ok = true;
+                        collections_read_ok = true;
                         for item in parsed.items {
                             record_collection_item(item);
                         }
+                    } else {
+                        notices.push("collections-v7 HTTP success but response schema unrecognized".to_string());
                     }
                 } else {
-                    eprintln!("[xbox-library] collections v7 b2bLicense HTTP {}", resp.status());
-                    notices.push(format!("[xbox-library] collections-v7 HTTP {}", resp.status().as_u16()));
+                    notices.push(xbox_library_failure("collections-v7", resp).await);
                 }
+            } else {
+                notices.push("collections-v7 network failure".to_string());
             }
+        } else {
+            notices.push("collections-v7 skipped: authorization unavailable".to_string());
         }
 
         // 1d. TitleHub PC title history — only used as a fallback if license APIs didn't respond,
         // so users don't see expired/unlicensed past-played games when they have no active license.
         if !license_sources_ok && !xuid.is_empty() {
+            notices.push("titlehub fallback: previous PC game history is not a subscription confirmation".to_string());
             let url = format!(
                 "https://titlehub.xboxlive.com/users/xuid({xuid})/titles/titlehistory/decoration/ProductId"
             );
@@ -1638,6 +1702,7 @@ pub extern "C" fn madeira_xodus_fetch_library(
         }
 
         Ok(LibraryResponseJson {
+            subscription_lookup_failed: subscription_name.is_none() && !collections_read_ok,
             subscription: subscription_name,
             items: out,
             notices,
