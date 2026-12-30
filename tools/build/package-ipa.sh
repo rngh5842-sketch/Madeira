@@ -51,6 +51,11 @@ xcodebuild \
 
 [[ -d "$APP" ]] || { echo "ERROR: xcodebuild succeeded but Madeira.app is missing" >&2; exit 1; }
 
+# R2 parity: the exact upstream release supplies optional binaries not built by the public CI recipe.
+# Required source-built components are never replaced.
+if [[ -n "${MADEIRA_R2_UPSTREAM_IPA:-}" ]]; then
+  python3 "$ROOT/tools/build/restore-upstream-runtime-r2.py" stage "$MADEIRA_R2_UPSTREAM_IPA" "$APP"
+fi
 python3 "$ROOT/tools/build/runtime-components.py" bundle "$APP"
 
 # (builtin-vpn) The packet tunnel extension needs its own networkextension entitlement in its own

@@ -371,7 +371,7 @@ enum XboxProgramPick {
         let lang = Locale.current.language.languageCode?.identifier ?? "en"
         let queryLanguage = "\(lang)-\(market)"
         setenv("MADEIRA_XBOX_QUERY_LANGUAGE", queryLanguage, 1)
-        LogStore.shared.log("[xbox-library] query locale=\(queryLanguage) market=\(market)")
+        LogStore.shared.log("[xbox-library] R2 query locale=\(queryLanguage) market=\(market)")
         setenv("MADEIRA_XBOX_MP_RP_SLASH", Self.mpSlash ? "1" : "0", 1)
         setenv("MADEIRA_XBOX_LAUNCH_SAFE", Self.launchSafe ? "1" : "0", 1)
         setenv("MADEIRA_XBOX_LIBRARY_WHOLE", Self.libraryWhole ? "1" : "0", 1)
@@ -411,7 +411,7 @@ enum XboxProgramPick {
                         LogStore.shared.log("[xbox-library] \(notice)", level: .error)
                     }
                 }
-                if Self.libraryWhole, payload.incomplete == true {
+                if Self.libraryWhole, payload.incomplete == true || subscriptionLookupFailed {
                     let fetched: Set<String> = Set(payload.items.map { $0.productId })
                     let kept = owned.filter { !fetched.contains($0.productId) }
                     LogStore.shared.log("[xbox-library] incomplete: \(kept.count) game(s) of the last list kept")

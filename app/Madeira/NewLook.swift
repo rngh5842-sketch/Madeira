@@ -3137,6 +3137,7 @@ struct StockStoreListPage: View {
     @State private var freeResult: String?
     @State private var showWorkshop = false
     @ObservedObject private var list = StockStoreList.shared
+    @ObservedObject private var xboxStatus = XboxLibrary.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var text = ""
     @FocusState private var field: Bool
@@ -3159,7 +3160,7 @@ struct StockStoreListPage: View {
     /// The stores with games in the list, in the Stores page's order.
     private var stores: [NewLookStore] {
         let present = Set(list.rows.map(\.store))
-        return NewLookStore.shown.filter { present.contains($0) }
+        return NewLookStore.shown.filter { present.contains($0) || $0 == .xbox }
     }
     private var filter: NewLookStore? {
         filterRaw == "all" ? nil : stores.first { $0.rawValue == filterRaw }
@@ -3208,6 +3209,13 @@ struct StockStoreListPage: View {
                                 .font(.footnote).foregroundStyle(.orange)
                         }
                         pills
+                        if filter == .xbox && xboxStatus.signedIn && xboxStatus.subscriptionLookupFailed {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("Xbox subscription could not be verified.").foregroundStyle(.orange)
+                                Button("Try again") { Task { await xboxStatus.refreshLibrary(interactive: true) } }
+                                    .disabled(xboxStatus.refreshing)
+                            }
+                        }
                         // The order in words, so a controller's A on Sort shows what changed (review finding 5).
                         if !rows.isEmpty {
                             Text(String(format: L("%@ games · %@"), String(rows.count), sort.name))
@@ -3314,6 +3322,10 @@ struct StockStoreListPage: View {
         return Group {
             if !query.isEmpty {
                 ContentUnavailableView.search(text: query)
+            } else if filter == .xbox && !xboxStatus.signedIn {
+                Text("Sign in to Xbox in Settings.").foregroundStyle(.secondary)
+            } else if filter == .xbox && xboxStatus.subscriptionLookupFailed {
+                Text("Xbox games could not be loaded.").foregroundStyle(.secondary)
             } else if list.rows.isEmpty {
                 ContentUnavailableView {
                     Label(L("No games yet"), systemImage: "bag")

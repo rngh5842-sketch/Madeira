@@ -1,8 +1,8 @@
-name: Build IPA (single Xcode 27 runner)
+name: Build IPA (Xbox Diagnostic R2, single Xcode 27 runner)
 
 on:
   push:
-    branches: ['codex/xboxdiag-single-runner']
+    branches: ['codex/xboxdiag-r2']
   workflow_dispatch:
 
 permissions:
@@ -390,6 +390,13 @@ jobs:
           path: |
             app/Madeira/libdxmt_combined.a
             build/dxmt-ios/shader-headers
+      - name: Download and verify exact upstream optional runtime
+        if: steps.ipa-cache.outputs.cache-hit != 'true'
+        run: |
+          curl --fail --location --retry 3 --max-time 300 -o "$RUNNER_TEMP/Madeira-0.3.31.ipa" https://github.com/willfaust/Madeira/releases/download/v0.3.31/Madeira-0.3.31.ipa
+          echo "ef0e22d08af3a2d11727ac6c492fc15bf927467ee806b36224d6d8c3c3e1c1bc  $RUNNER_TEMP/Madeira-0.3.31.ipa" | shasum -a 256 -c -
+          python3 tools/build/restore-upstream-runtime-r2.py inspect "$RUNNER_TEMP/Madeira-0.3.31.ipa"
+          echo "MADEIRA_R2_UPSTREAM_IPA=$RUNNER_TEMP/Madeira-0.3.31.ipa" >> "$GITHUB_ENV"
       - name: Build and package Madeira
         if: steps.ipa-cache.outputs.cache-hit != 'true'
         run: |
@@ -400,9 +407,10 @@ jobs:
           test -s dist/Madeira.ipa
           unzip -tq dist/Madeira.ipa
           python3 tools/build/runtime-components.py ipa dist/Madeira.ipa
+          python3 tools/build/restore-upstream-runtime-r2.py verify dist/Madeira.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: Madeira-ipa
+          name: Madeira-Xbox-Diagnostic-R2
           path: dist/Madeira.ipa
           if-no-files-found: error
           retention-days: 3

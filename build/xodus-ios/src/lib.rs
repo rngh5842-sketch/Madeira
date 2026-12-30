@@ -239,6 +239,36 @@ fn device_token_from(status: u16, json: &serde_json::Value) -> Option<String> {
     (status == 200 && !token.is_empty()).then(|| token.to_string())
 }
 
+// R2: classify transport failures without exposing tokens, URLs or raw error text.
+fn xbox_transport_category(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() { return "timeout"; }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(e) = source {
+        let message = e.to_string().to_ascii_lowercase();
+        if message.contains("certificate") || message.contains("tls") || message.contains("ssl") {
+            return "tls";
+        }
+        if message.contains("dns") || message.contains("name resolution") || message.contains("lookup address") {
+            return "dns";
+        }
+        source = e.source();
+    }
+    if error.is_connect() { "connect" }
+    else if error.is_request() { "request" }
+    else { "other" }
+}
+
+async fn xbox_auth_send<B: Serialize>(
+    client: &reqwest::Client, url: &str, body: &B,
+) -> Result<reqwest::Response, reqwest::Error> {
+    client.post(url)
+        .header("Content-Type", "application/json")
+        .header("x-xbl-contract-version", "1")
+        .json(body)
+        .timeout(std::time::Duration::from_secs(20))
+        .send().await
+}
+
 async fn xbox_auth_post<B: Serialize>(
     client: &reqwest::Client,
     url: &str,
@@ -246,14 +276,32 @@ async fn xbox_auth_post<B: Serialize>(
     rp: &str,
     stage: &str,
 ) -> Result<xodus::models::xbox::XstsResponse, String> {
-    let resp = client
-        .post(url)
-        .header("Content-Type", "application/json")
-        .header("x-xbl-contract-version", "1")
-        .json(body)
-        .send()
-        .await
-        .map_err(|_| format!("Couldn't reach Xbox. Check the connection and refresh. [xbox-auth] rp={rp} stage={stage} net"))?;
+    // Do not retry HTTP refusals. Only a transport failure gets one independent
+    // connection using the platform's TLS implementation and HTTP/1.1.
+    let resp = match xbox_auth_send(client, url, body).await {
+        Ok(response) => response,
+        Err(first) => {
+            let category = xbox_transport_category(&first);
+            if first.is_builder() || !first.is_request() && !first.is_connect() && !first.is_timeout() {
+                return Err(format!("Xbox sign-in request failed. [xbox-auth] rp={rp} stage={stage} net primary={category}"));
+            }
+            let alternate = reqwest::Client::builder()
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+                .tls_backend_native()
+                .http1_only()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(8))
+                .build()
+                .map_err(|_| format!("Couldn't reach Xbox. [xbox-auth] rp={rp} stage={stage} net primary={category} fallback=client-init"))?;
+            match xbox_auth_send(&alternate, url, body).await {
+                Ok(response) => {
+                    eprintln!("[xbox-auth] stage={stage} transport=native-http1 primary={category} http={}", response.status().as_u16());
+                    response
+                }
+                Err(second) => return Err(format!("Couldn't reach Xbox. Check the connection and refresh. [xbox-auth] rp={rp} stage={stage} net primary={category} fallback=native-http1:{}", xbox_transport_category(&second))),
+            }
+        }
+    };
     let status = resp.status();
     if !status.is_success() {
         let content_type = resp
@@ -269,21 +317,8 @@ async fn xbox_auth_post<B: Serialize>(
             .and_then(|v| v.get("XErr").and_then(|x| x.as_u64()));
         let code = xerr.map(|x| x.to_string()).unwrap_or_else(|| "none".into());
         if xerr.is_none() && status.as_u16() == 400 {
-            let raw_preview: String = String::from_utf8_lossy(&body_bytes)
-                .chars()
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .take(200)
-                .collect();
-            let preview = if raw_preview.trim().is_empty() {
-                "<empty>".to_string()
-            } else {
-                raw_preview.trim().to_string()
-            };
-            eprintln!("[xbox-auth] rp={rp} stage={stage} http=400 xerr=none ct={content_type} body={preview}");
-            let text = "Xbox sign-in isn't answering right now. Try again in a bit.";
-            return Err(format!(
-                "{text} [xbox-auth] rp={rp} stage={stage} http=400 xerr=none ct={content_type} body={preview}"
-            ));
+            let format = if content_type.contains("json") { "json" } else if content_type.contains("html") { "html" } else { "other" };
+            return Err(format!("Xbox sign-in isn't answering right now. [xbox-auth] rp={rp} stage={stage} http=400 xerr=none format={format}"));
         }
         let text = match (xerr, status.as_u16()) {
             (Some(x), _) => xerr_player_text(x),
@@ -508,6 +543,7 @@ pub extern "C" fn madeira_xodus_init(
     }
 
     let client = reqwest::Client::builder()
+        .tls_backend_rustls()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());

@@ -466,6 +466,12 @@ struct XboxSettingsSection: View {
                 LabeledContent("Subscription", value: xbox.subscriptionLookupFailed
                     ? "Unverified — lookup failed"
                     : (xbox.subscriptionName ?? "Not detected"))
+                Button {
+                    Task { await xbox.refreshLibrary(interactive: true) }
+                } label: {
+                    Label("Refresh Xbox library", systemImage: "arrow.clockwise")
+                }
+                .disabled(xbox.refreshing)
                 Button("Sign out of Xbox", role: .destructive) { confirmSignOut = true }
                     .padRow("xbox-sign-out", when: StorePadPopups.on) { confirmSignOut = true }
                     .storeAsk(confirmSignOut) { confirmSignOut = false }
