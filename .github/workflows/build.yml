@@ -27,7 +27,51 @@ env:
   GIT_CONFIG_VALUE_0: https://github.com/willfaust/rpmalloc.git
 
 jobs:
+  runner-check:
+    name: Xcode 27 runner smoke test
+    runs-on: xcode-27
+    timeout-minutes: 5
+    steps:
+      - name: Check Apple Silicon and Xcode 27
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          xcodebuild -version | grep -E '^Xcode 27([.]|$)'
+          xcrun --sdk iphoneos --show-sdk-version | grep -E '^27([.]|$)'
+          xcrun --sdk macosx --show-sdk-version
+          xcode-select -p
+          xcrun clang --version
+          df -h .
+      - name: Check required tools
+        run: |
+          git --version
+          python3 --version
+          brew --version
+          rustup --version
+          cargo --version
+          swiftc --version
+
+  host-checks:
+    name: Portable preflight (Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check cache recipes and recommendations
+        run: |
+          python3 tests/host/check-ci-component-keys.py
+          python3 tests/host/check-recommendation-data.py
+      - name: Check shell function definitions precede their calls
+        run: |
+          python3 tests/host/check-sh-functions-defined-first.py --self-test
+          python3 tests/host/check-sh-functions-defined-first.py
+
   plan:
+    needs: [runner-check, host-checks]
     runs-on: xcode-27
     outputs:
       ipa: ${{ steps.key.outputs.ipa }}
@@ -39,7 +83,6 @@ jobs:
       - name: Check build reuse rules
         run: |
           python3 tests/host/check-build-inputs.py
-          python3 tests/host/check-ci-component-keys.py
           python3 tests/host/check-ffmpeg-source-reuse.py
           cc -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -pthread -I madeira-d3d12/src madeira-d3d12/tests/native/dxil_cache_test.c -o "$RUNNER_TEMP/dxil-cache-test"
           "$RUNNER_TEMP/dxil-cache-test"
@@ -48,17 +91,15 @@ jobs:
           python3 tests/host/check-app-link-inputs.py
           python3 tests/host/check-runtime-components.py
           python3 tests/host/check-wow-routes.py
-          python3 tests/host/check-recommendation-data.py
           python3 tests/host/check-dxmt-d9-vb-range.py
       - name: Check touch control layouts and editor
         run: python3 tests/host/check-control-presets.py
-      - name: Check shell function definitions precede their calls
-        run: |
-          python3 tests/host/check-sh-functions-defined-first.py --self-test
-          python3 tests/host/check-sh-functions-defined-first.py
       - name: Check Steam connection recovery
         if: hashFiles('tests/host/check-steam-cm-transport.py') != ''
         run: python3 tests/host/check-steam-cm-transport.py
+      - name: Check Xbox diagnostic regression (host fixture)
+        continue-on-error: true
+        run: python3 tests/host/check-xbox-library-whole.py
       - id: sdk
         run: bash tools/build/ci-input-key.sh
       - id: key
