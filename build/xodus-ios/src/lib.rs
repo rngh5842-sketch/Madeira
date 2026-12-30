@@ -269,6 +269,41 @@ async fn xbox_auth_send<B: Serialize>(
         .send().await
 }
 
+// R3: independent Apple URL Loading System transport on iOS. Only the two
+// fixed Xbox auth endpoints are allowed by the bridge. No credentials in logs.
+#[cfg(target_os = "ios")]
+unsafe extern "C" {
+    fn madeira_xbox_native_post(url: *const c_char, body: *const c_char,
+        response: *mut *mut c_char) -> i32;
+    fn madeira_xbox_native_free(response: *mut c_char);
+}
+
+#[cfg(target_os = "ios")]
+async fn xbox_auth_apple(url: &str, body: String) -> Result<(u16, String, Vec<u8>), String> {
+    let url = CString::new(url).map_err(|_| "invalid-url".to_string())?;
+    let body = CString::new(body).map_err(|_| "invalid-body".to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let mut out = std::ptr::null_mut();
+        let code = unsafe { madeira_xbox_native_post(url.as_ptr(), body.as_ptr(), &mut out) };
+        let bytes = if out.is_null() { Vec::new() } else {
+            let bytes = unsafe { CStr::from_ptr(out) }.to_bytes().to_vec();
+            unsafe { madeira_xbox_native_free(out) };
+            bytes
+        };
+        if !(100..=599).contains(&code) {
+            return Err(format!("apple-urlsession={code}"));
+        }
+        let format = if serde_json::from_slice::<serde_json::Value>(&bytes).is_ok() {
+            "application/json"
+        } else { "unknown" };
+        Ok((code as u16, format.to_string(), bytes))
+    }).await.map_err(|_| "apple-urlsession-task".to_string())?
+}
+#[cfg(not(target_os = "ios"))]
+async fn xbox_auth_apple(_: &str, _: String) -> Result<(u16, String, Vec<u8>), String> {
+    Err("apple-urlsession-unavailable-on-host".into())
+}
+
 async fn xbox_auth_post<B: Serialize>(
     client: &reqwest::Client,
     url: &str,
@@ -276,60 +311,49 @@ async fn xbox_auth_post<B: Serialize>(
     rp: &str,
     stage: &str,
 ) -> Result<xodus::models::xbox::XstsResponse, String> {
-    // Do not retry HTTP refusals. Only a transport failure gets one independent
-    // connection using the platform's TLS implementation and HTTP/1.1.
-    let resp = match xbox_auth_send(client, url, body).await {
-        Ok(response) => response,
+    // R3 preserves the original reqwest client; native URLSession is attempted
+    // only for transport failures, never for HTTP refusals.
+    let (status, content_type, body_bytes) = match xbox_auth_send(client, url, body).await {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            let ct = response.headers().get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()).unwrap_or("none").to_string();
+            let bytes = response.bytes().await
+                .map_err(|e| format!("[xbox-auth] rp={rp} stage={stage} body-read={}", xbox_transport_category(&e)))?;
+            (status, ct, bytes.to_vec())
+        }
         Err(first) => {
             let category = xbox_transport_category(&first);
             if first.is_builder() || !first.is_request() && !first.is_connect() && !first.is_timeout() {
                 return Err(format!("Xbox sign-in request failed. [xbox-auth] rp={rp} stage={stage} net primary={category}"));
             }
-            let alternate = reqwest::Client::builder()
-                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-                .tls_backend_native()
-                .http1_only()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(std::time::Duration::from_secs(8))
-                .build()
-                .map_err(|_| format!("Couldn't reach Xbox. [xbox-auth] rp={rp} stage={stage} net primary={category} fallback=client-init"))?;
-            match xbox_auth_send(&alternate, url, body).await {
-                Ok(response) => {
-                    eprintln!("[xbox-auth] stage={stage} transport=native-http1 primary={category} http={}", response.status().as_u16());
-                    response
+            let json = serde_json::to_string(body).map_err(|_| "Xbox request serialization failed.".to_string())?;
+            match xbox_auth_apple(url, json).await {
+                Ok(result) => {
+                    eprintln!("[xbox-auth] stage={stage} transport=apple-urlsession primary={category} http={}", result.0);
+                    result
                 }
-                Err(second) => return Err(format!("Couldn't reach Xbox. Check the connection and refresh. [xbox-auth] rp={rp} stage={stage} net primary={category} fallback=native-http1:{}", xbox_transport_category(&second))),
+                Err(second) => return Err(format!("Couldn't reach Xbox. [xbox-auth] rp={rp} stage={stage} net primary={category} fallback={second}")),
             }
         }
     };
-    let status = resp.status();
-    if !status.is_success() {
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("none")
-            .to_string();
-        let body_bytes = resp.bytes().await.unwrap_or_default();
-        // Xbox puts the reason in the JSON body as XErr (no account data in it).
+    if !(200..300).contains(&status) {
         let xerr = serde_json::from_slice::<serde_json::Value>(&body_bytes)
-            .ok()
-            .and_then(|v| v.get("XErr").and_then(|x| x.as_u64()));
+            .ok().and_then(|v| v.get("XErr").and_then(|x| x.as_u64()));
         let code = xerr.map(|x| x.to_string()).unwrap_or_else(|| "none".into());
-        if xerr.is_none() && status.as_u16() == 400 {
+        if xerr.is_none() && status == 400 {
             let format = if content_type.contains("json") { "json" } else if content_type.contains("html") { "html" } else { "other" };
             return Err(format!("Xbox sign-in isn't answering right now. [xbox-auth] rp={rp} stage={stage} http=400 xerr=none format={format}"));
         }
-        let text = match (xerr, status.as_u16()) {
+        let text = match (xerr, status) {
             (Some(x), _) => xerr_player_text(x),
             (None, 401) | (None, 403) => "Xbox refused the sign-in. Sign out of Xbox in Madeira and sign in again.",
             (None, 400) => "Xbox refused the sign-in request.",
             _ => "Xbox sign-in isn't answering right now. Try again in a bit.",
         };
-        return Err(format!("{text} [xbox-auth] rp={rp} stage={stage} http={} xerr={code}", status.as_u16()));
+        return Err(format!("{text} [xbox-auth] rp={rp} stage={stage} http={status} xerr={code}"));
     }
-    resp.json::<xodus::models::xbox::XstsResponse>()
-        .await
+    serde_json::from_slice::<xodus::models::xbox::XstsResponse>(&body_bytes)
         .map_err(|_| format!("Xbox sign-in sent an answer Madeira can't read. [xbox-auth] rp={rp} stage={stage} parse"))
 }
 
@@ -543,7 +567,6 @@ pub extern "C" fn madeira_xodus_init(
     }
 
     let client = reqwest::Client::builder()
-        .tls_backend_rustls()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());

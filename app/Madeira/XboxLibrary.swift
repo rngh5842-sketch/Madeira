@@ -5,6 +5,96 @@
 import Foundation
 import UIKit
 
+// BEGIN xbox-r3-apple-transport
+// Native URL loading uses Apple's default certificate and hostname validation.
+// A private ephemeral session does not follow redirects or retain auth cookies.
+private final class XboxNativeNoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+private final class XboxNativeResult: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: (Int32, String?) = (-1001, nil)
+    func put(_ value: (Int32, String?)) {
+        lock.lock(); defer { lock.unlock() }
+        result = value
+    }
+    func get() -> (Int32, String?) {
+        lock.lock(); defer { lock.unlock() }
+        return result
+    }
+}
+
+// Invoked only from a Tokio blocking worker, not the UI thread. The returned
+// string is allocated by strdup and must be released by madeira_xbox_native_free.
+@_cdecl("madeira_xbox_native_post")
+func madeiraXboxNativePost(_ urlPtr: UnsafePointer<CChar>?,
+                           _ bodyPtr: UnsafePointer<CChar>?,
+                           _ output: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> Int32 {
+    guard let output else { return -1000 }
+    output.pointee = nil
+    guard !Thread.isMainThread, let urlPtr, let bodyPtr,
+          let rawURL = String(validatingUTF8: urlPtr),
+          ["https://user.auth.xboxlive.com/user/authenticate",
+           "https://xsts.auth.xboxlive.com/xsts/authorize"].contains(rawURL),
+          let url = URL(string: rawURL),
+          let body = String(validatingUTF8: bodyPtr),
+          body.utf8.count <= 1_048_576 else { return -1000 }
+
+    let config = URLSessionConfiguration.ephemeral
+    config.timeoutIntervalForRequest = 15
+    config.timeoutIntervalForResource = 20
+    config.httpShouldSetCookies = false
+    config.httpCookieStorage = nil
+    config.urlCache = nil
+    let session = URLSession(configuration: config, delegate: XboxNativeNoRedirect(), delegateQueue: nil)
+    defer { session.invalidateAndCancel() }
+    var request = URLRequest(url: url)
+    request.httpMethod = "POST"
+    request.httpBody = Data(body.utf8)
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.setValue("1", forHTTPHeaderField: "x-xbl-contract-version")
+    request.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", forHTTPHeaderField: "User-Agent")
+    let result = XboxNativeResult()
+    let done = DispatchSemaphore(value: 0)
+    let task = session.dataTask(with: request) { data, response, error in
+        defer { done.signal() }
+        if let error = error as NSError? {
+            result.put((error.domain == NSURLErrorDomain ? Int32(clamping: error.code) : -1, nil))
+            return
+        }
+        guard let http = response as? HTTPURLResponse,
+              let data, data.count <= 1_048_576,
+              let string = String(data: data, encoding: .utf8),
+              !string.utf8.contains(0) else {
+            result.put((-1017, nil)); return
+        }
+        result.put((Int32(http.statusCode), string))
+    }
+    task.resume()
+    guard done.wait(timeout: .now() + 22) == .success else {
+        task.cancel()
+        return -1001
+    }
+    let (status, responseText) = result.get()
+    if let responseText {
+        guard let allocated = strdup(responseText) else { return -1 }
+        output.pointee = allocated
+    }
+    return status
+}
+
+@_cdecl("madeira_xbox_native_free")
+func madeiraXboxNativeFree(_ ptr: UnsafeMutablePointer<CChar>?) {
+    free(ptr)
+}
+// END xbox-r3-apple-transport
+
 /// An Xbox PC / Microsoft Store game the account owns or can install via Game Pass.
 struct XboxOwnedGame: Codable, Identifiable, Hashable, Sendable {
     var productId: String
@@ -371,7 +461,7 @@ enum XboxProgramPick {
         let lang = Locale.current.language.languageCode?.identifier ?? "en"
         let queryLanguage = "\(lang)-\(market)"
         setenv("MADEIRA_XBOX_QUERY_LANGUAGE", queryLanguage, 1)
-        LogStore.shared.log("[xbox-library] R2 query locale=\(queryLanguage) market=\(market)")
+        LogStore.shared.log("[xbox-library] R3 query locale=\(queryLanguage) market=\(market)")
         setenv("MADEIRA_XBOX_MP_RP_SLASH", Self.mpSlash ? "1" : "0", 1)
         setenv("MADEIRA_XBOX_LAUNCH_SAFE", Self.launchSafe ? "1" : "0", 1)
         setenv("MADEIRA_XBOX_LIBRARY_WHOLE", Self.libraryWhole ? "1" : "0", 1)

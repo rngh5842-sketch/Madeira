@@ -1,8 +1,8 @@
-name: Build IPA (Xbox Diagnostic R2, single Xcode 27 runner)
+name: Build IPA (Xbox Diagnostic R3, single Xcode 27 runner)
 
 on:
   push:
-    branches: ['codex/xboxdiag-r2']
+    branches: ['codex/xboxdiag-r3']
   workflow_dispatch:
 
 permissions:
@@ -37,6 +37,20 @@ jobs:
           rustup --version
           swiftc --version
           df -h .
+      - name: Typecheck native Xbox transport before expensive build
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          src = Path("app/Madeira/XboxLibrary.swift").read_text()
+          bridge = src.split("// BEGIN xbox-r3-apple-transport", 1)[1].split("// END xbox-r3-apple-transport", 1)[0]
+          assert "completionHandler(nil)" in bridge
+          assert "URLSessionConfiguration.ephemeral" in bridge
+          assert "didReceive challenge" not in bridge
+          assert "serverTrust" not in bridge
+          Path("/tmp/madeira-xbox-native-r3.swift").write_text("import Foundation\nimport Darwin\n" + bridge)
+          PY
+          swiftc -swift-version 5 -typecheck /tmp/madeira-xbox-native-r3.swift
       - id: sdk
         run: bash tools/build/ci-input-key.sh
       - name: Pin verified SDK for this job
@@ -410,7 +424,7 @@ jobs:
           python3 tools/build/restore-upstream-runtime-r2.py verify dist/Madeira.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: Madeira-Xbox-Diagnostic-R2
+          name: Madeira-Xbox-Diagnostic-R3
           path: dist/Madeira.ipa
           if-no-files-found: error
           retention-days: 3
