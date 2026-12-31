@@ -1,0 +1,44 @@
+name: R3 hosted runner allocation diagnostic
+on:
+  push:
+    branches: ['codex/xboxdiag-r3-runner-probe']
+    paths: ['.github/workflows/runner-probe.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  xcode27:
+    name: Xcode 27 ARM64 allocation
+    runs-on: xcode-27
+    timeout-minutes: 5
+    steps:
+      - name: Check required build toolchain
+        run: |
+          uname -m
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcode-select -p
+          df -h .
+  macos26:
+    name: macOS 26 ARM64 allocation
+    runs-on: macos-26
+    timeout-minutes: 5
+    steps:
+      - name: Inventory Xcode and SDK versions
+        run: |
+          uname -m
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          ls -d /Applications/Xcode*.app
+          df -h .
+  linux:
+    name: Linux allocation control
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify repository can acquire hosted runners
+        run: uname -a
