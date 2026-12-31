@@ -436,3 +436,5 @@ jobs:
           key: ${{ steps.ipa-key.outputs.key }}
           path: |
             dist/Madeira.ipa
+
+# Requeue R3 following Actions re-enablement (2026-12-31 KST).
