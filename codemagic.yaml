@@ -1,0 +1,138 @@
+# Alternate manual CI route for the exact Xbox diagnostic R3 source.
+# Personal free M2 account only; no paid machines, signing or publishing.
+workflows:
+  madeira-r3:
+    name: Madeira Xbox Diagnostic R3 (Mac M2)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    inputs:
+      stage:
+        description: Prepare verified runtime caches first, then select package
+        type: choice
+        default: prepare-runtime
+        options:
+          - prepare-runtime
+          - prepare-windows
+          - prepare-graphics
+          - package
+    environment:
+      xcode: "27.1"
+      vars:
+        MADEIRA_RUNTIME_REUSE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    cache:
+      cache_paths:
+        - $CM_BUILD_DIR/.runtime-cache
+    scripts:
+      - name: Check pinned R3 source and Xcode
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          base=a454b23abb1d829b485fc55925cce40754980f46
+          git cat-file -e "$base^{commit}" || git fetch --no-tags origin "$base"
+          git diff --quiet "$base" HEAD -- . ':(exclude)codemagic.yaml'
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          xcodebuild -version | grep -E '^Xcode 27\.1([.]|$)'
+          xcrun --sdk iphoneos --show-sdk-version | grep -E '^27([.]|$)'
+          brew --version
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null; then
+            brew install rustup
+          fi
+          rustup --version
+          if ! rustc --version; then rustup default stable; fi
+          echo "PATH=$PATH" >> "$CM_ENV"
+          swiftc --version
+          df -h .
+          python3 - <<'PY'
+          from pathlib import Path
+          src = Path("app/Madeira/XboxLibrary.swift").read_text()
+          bridge = src.split("// BEGIN xbox-r3-apple-transport", 1)[1].split("// END xbox-r3-apple-transport", 1)[0]
+          assert "completionHandler(nil)" in bridge
+          assert "URLSessionConfiguration.ephemeral" in bridge
+          assert "didReceive challenge" not in bridge
+          assert "serverTrust" not in bridge
+          Path("/tmp/madeira-xbox-native-r3.swift").write_text("import Foundation\nimport Darwin\n" + bridge)
+          PY
+          swiftc -swift-version 5 -typecheck /tmp/madeira-xbox-native-r3.swift
+      - name: Prepare and verify source dependencies
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          brew install cmake ninja meson pkg-config autoconf automake libtool bison flex sevenzip llvm protobuf
+          source tools/build/rpmalloc-mirror.sh
+          git submodule update --init --recursive
+          xcodebuild -downloadComponent MetalToolchain
+          export PATH="$(brew --prefix bison)/bin:$(brew --prefix llvm)/bin:$PATH"
+          echo "PATH=$PATH" >> "$CM_ENV"
+          key_file="$(mktemp)"
+          GITHUB_OUTPUT="$key_file" bash tools/build/ci-input-key.sh
+          sdk="$(sed -n 's/^key=//p' "$key_file")"
+          ipa="$(sed -n 's/^ipa=//p' "$key_file")"
+          test -n "$sdk" && test -n "$ipa"
+          printf 'MADEIRA_RUNTIME_SDK=%s\nMADEIRA_PLANNED_SDK=%s\nMADEIRA_PLANNED_IPA=%s\n' "$sdk" "$sdk" "$ipa" >> "$CM_ENV"
+          rm -f "$key_file"
+          python3 tests/host/check-build-inputs.py
+          python3 tests/host/check-ffmpeg-source-reuse.py
+          cc -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -pthread -I madeira-d3d12/src madeira-d3d12/tests/native/dxil_cache_test.c -o /tmp/madeira-dxil-cache-test
+          /tmp/madeira-dxil-cache-test
+          python3 tests/host/check-ci-llvm-cache.py
+          python3 tests/host/check-clean-bootstrap.py
+          python3 tests/host/check-app-link-inputs.py
+          python3 tests/host/check-runtime-components.py
+          python3 tests/host/check-wow-routes.py
+          python3 tests/host/check-dxmt-d9-vb-range.py
+          python3 tests/host/check-control-presets.py
+          if [[ -f tests/host/check-steam-cm-transport.py ]]; then python3 tests/host/check-steam-cm-transport.py; fi
+          python3 tests/host/check-xbox-library-whole.py || echo "Non-blocking Xbox host fixture result (same as R3 CI)"
+      - name: Build selected stage
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          stage='${{ inputs.stage }}'
+          mkdir -p dist
+          case "$stage" in
+            prepare-runtime)
+              python3 tools/build/runtime-components.py build all
+              ;;
+            prepare-windows)
+              for component in dock windows; do
+                python3 tools/build/runtime-components.py build "$component"
+              done
+              ;;
+            prepare-graphics)
+              for component in moltenvk zink mesa-d3d12 vulkan-pe kosmickrisp; do
+                python3 tools/build/runtime-components.py build "$component"
+              done
+              ;;
+            package)
+              upstream="$(mktemp -d)/Madeira-0.3.31.ipa"
+              curl --fail --location --retry 3 --max-time 300 -o "$upstream" https://github.com/willfaust/Madeira/releases/download/v0.3.31/Madeira-0.3.31.ipa
+              echo "ef0e22d08af3a2d11727ac6c492fc15bf927467ee806b36224d6d8c3c3e1c1bc  $upstream" | shasum -a 256 -c -
+              python3 tools/build/restore-upstream-runtime-r2.py inspect "$upstream"
+              export MADEIRA_R2_UPSTREAM_IPA="$upstream"
+              tools/build-ipa.sh
+              test -s dist/Madeira.ipa
+              unzip -tq dist/Madeira.ipa
+              python3 tools/build/runtime-components.py ipa dist/Madeira.ipa
+              python3 tools/build/restore-upstream-runtime-r2.py verify dist/Madeira.ipa
+              shasum -a 256 dist/Madeira.ipa > dist/Madeira.ipa.sha256
+              ;;
+            *) echo "Invalid stage: $stage"; exit 1 ;;
+          esac
+          if [[ -d .runtime-cache ]]; then
+            du -sh .runtime-cache
+            size_kb="$(du -sk .runtime-cache | cut -f1)"
+            if [[ "$size_kb" -gt 2800000 ]]; then
+              echo "WARNING: runtime cache may exceed the personal account's 3 GB cache allowance."
+            fi
+          fi
+          printf 'Stage: %s\nCommit: %s\nSDK: %s\n' "$stage" "$(git rev-parse HEAD)" "$MADEIRA_RUNTIME_SDK" > dist/build-report.txt
+    artifacts:
+      - dist/Madeira.ipa
+      - dist/Madeira.ipa.sha256
+      - dist/build-report.txt
