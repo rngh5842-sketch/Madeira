@@ -5,16 +5,7 @@ workflows:
     name: Madeira Xbox Diagnostic R3 (Mac M2)
     instance_type: mac_mini_m2
     max_build_duration: 120
-    inputs:
-      stage:
-        description: Prepare verified runtime caches first, then select package
-        type: choice
-        default: prepare-runtime
-        options:
-          - prepare-runtime
-          - prepare-windows
-          - prepare-graphics
-          - package
+    # Fixed package mode: no UI-selected stage to be lost at dispatch.
     environment:
       xcode: "27.1"
       vars:
@@ -123,7 +114,8 @@ workflows:
               "$py" --version
             fi
           done
-          stage='${{ inputs.stage }}'
+          stage='package'
+          echo "MADEIRA_BUILD_STAGE=$stage"
           mkdir -p dist
           case "$stage" in
             prepare-runtime)
@@ -165,4 +157,3 @@ workflows:
     artifacts:
       - dist/Madeira.ipa
       - dist/Madeira.ipa.sha256
-      - dist/build-report.txt
