@@ -37,6 +37,9 @@ workflows:
           xcodebuild -version | grep -E '^Xcode 27\.1([.]|$)'
           xcrun --sdk iphoneos --show-sdk-version | grep -E '^27([.]|$)'
           brew --version
+          # Keep the working interpreter, but remove pyenv's stale version shims.
+          export PATH="$(python3 -c 'import os, sys; shim = os.path.expanduser("~/.pyenv/shims"); print(os.pathsep.join([os.path.dirname(sys.executable)] + [p for p in os.environ["PATH"].split(os.pathsep) if os.path.realpath(p) != os.path.realpath(shim)]))')"
+          python3 --version
           export PATH="$HOME/.cargo/bin:$PATH"
           if ! command -v rustup >/dev/null; then
             brew install rustup
@@ -75,6 +78,9 @@ workflows:
           xcodebuild -downloadComponent MetalToolchain
           export PATH="$(brew --prefix bison)/bin:$(brew --prefix llvm)/bin:$(brew --prefix rustup)/bin:$HOME/.cargo/bin:$PATH"
           export PATH="$PATH:$(dirname "$(rustup which rustc)")"
+          # Keep the working interpreter, but remove pyenv's stale version shims.
+          export PATH="$(python3 -c 'import os, sys; shim = os.path.expanduser("~/.pyenv/shims"); print(os.pathsep.join([os.path.dirname(sys.executable)] + [p for p in os.environ["PATH"].split(os.pathsep) if os.path.realpath(p) != os.path.realpath(shim)]))')"
+          python3 --version
           rustc --version
           cargo --version
           echo "PATH=$PATH" >> "$CM_ENV"
@@ -105,8 +111,18 @@ workflows:
           cd "$CM_BUILD_DIR"
           export PATH="$(brew --prefix bison)/bin:$(brew --prefix llvm)/bin:$(brew --prefix rustup)/bin:$HOME/.cargo/bin:$PATH"
           export PATH="$PATH:$(dirname "$(rustup which rustc)")"
+          # Keep the working interpreter, but remove pyenv's stale version shims.
+          export PATH="$(python3 -c 'import os, sys; shim = os.path.expanduser("~/.pyenv/shims"); print(os.pathsep.join([os.path.dirname(sys.executable)] + [p for p in os.environ["PATH"].split(os.pathsep) if os.path.realpath(p) != os.path.realpath(shim)]))')"
+          python3 --version
           rustc --version
           cargo --version
+          # Mesa 26.3 probes several versioned Python executables during setup.
+          for py in python3.16 python3.15 python3.14 python3.13 python3.12 python3.11 python3.10 python3.9; do
+            if command -v "$py" >/dev/null 2>&1; then
+              command -v "$py"
+              "$py" --version
+            fi
+          done
           stage='${{ inputs.stage }}'
           mkdir -p dist
           case "$stage" in
