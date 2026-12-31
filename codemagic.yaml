@@ -41,8 +41,15 @@ workflows:
           if ! command -v rustup >/dev/null; then
             brew install rustup
           fi
+          # Homebrew rustup is keg-only on the current Codemagic image.
+          export PATH="$(brew --prefix rustup)/bin:$HOME/.cargo/bin:$PATH"
           rustup --version
-          if ! rustc --version; then rustup default stable; fi
+          rustup default stable
+          rust_bin="$(dirname "$(rustup which rustc)")"
+          export PATH="$PATH:$rust_bin"
+          rustc --version
+          cargo --version
+          printf 'MADEIRA_RUST_BIN=%s\n' "$rust_bin" >> "$CM_ENV"
           echo "PATH=$PATH" >> "$CM_ENV"
           swiftc --version
           df -h .
@@ -66,7 +73,10 @@ workflows:
           source tools/build/rpmalloc-mirror.sh
           git submodule update --init --recursive
           xcodebuild -downloadComponent MetalToolchain
-          export PATH="$(brew --prefix bison)/bin:$(brew --prefix llvm)/bin:$PATH"
+          export PATH="$(brew --prefix bison)/bin:$(brew --prefix llvm)/bin:$(brew --prefix rustup)/bin:$HOME/.cargo/bin:$PATH"
+          export PATH="$PATH:$(dirname "$(rustup which rustc)")"
+          rustc --version
+          cargo --version
           echo "PATH=$PATH" >> "$CM_ENV"
           key_file="$(mktemp)"
           GITHUB_OUTPUT="$key_file" bash tools/build/ci-input-key.sh
@@ -93,6 +103,10 @@ workflows:
           #!/bin/bash
           set -euo pipefail
           cd "$CM_BUILD_DIR"
+          export PATH="$(brew --prefix bison)/bin:$(brew --prefix llvm)/bin:$(brew --prefix rustup)/bin:$HOME/.cargo/bin:$PATH"
+          export PATH="$PATH:$(dirname "$(rustup which rustc)")"
+          rustc --version
+          cargo --version
           stage='${{ inputs.stage }}'
           mkdir -p dist
           case "$stage" in
