@@ -1,15 +1,15 @@
-name: Build IPA (Xbox Diagnostic R3, single Xcode 27 runner)
+name: Build IPA (R3 hosted runner recovery)
 
 on:
   push:
-    branches: ['codex/xboxdiag-r3']
+    branches: ['codex/xboxdiag-r3-hosted-recovery']
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: madeira-single-${{ github.ref }}
+  group: madeira-r3-recovery-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -437,4 +437,4 @@ jobs:
           path: |
             dist/Madeira.ipa
 
-# Requeue R3 following Actions re-enablement (2026-12-31 KST).
+# Isolated runner acquisition recovery; unchanged R3 build steps and Xcode SDK validation.
